@@ -9,7 +9,7 @@ BLOG METADATA (for Workfront submission):
 - Keywords: Ray checkpointing, RHOAI, fault tolerance, distributed training, S3 storage
 -->
 
-When training machine learning models on distributed systems, job interruptions are inevitable. Whether due to node failures, preemption, or manual stops, losing hours of training progress is costly. Ray Train's checkpointing feature solves this by periodically saving model state to persistent storage, allowing training to resume exactly where it left off.
+When training machine learning models on distributed systems, job interruptions are inevitable. Whether due to node failures, preemption, or manual stops, losing hours of training progress is costly. Ray Train's checkpointing feature solves this by periodically saving model state to persistent storage, allowing training to resume exactly where it left off. That pattern pays off especially when training runs under workload queuing such as [Kueue](https://kueue.sigs.k8s.io/), where jobs can be **preempted** or **evicted** so the cluster can honor priorities and quotas—checkpoints ensure that work is not lost when the orchestrator reshapes who is allowed to run.
 
 **Primary CTA: [Start a Red Hat OpenShift AI trial](https://www.redhat.com/en/technologies/cloud-computing/openshift/openshift-ai/trial)**
 
@@ -18,7 +18,7 @@ In this tutorial, you'll learn how to implement fault-tolerant training on [Red 
 - Configuring S3 storage for model checkpoints
 - Writing a Ray Train script that automatically saves and restores checkpoints
 - Submitting and managing Ray jobs from a Jupyter notebook using the CodeFlare SDK
-- Demonstrating checkpoint resume after a simulated job interruption
+- Demonstrating checkpoint resume after deleting and resubmitting the RayJob
 
 ## Prerequisites
 
@@ -198,8 +198,9 @@ print(f"Ray Dashboard: {cluster.cluster_dashboard_uri()}")
 
 Open the dashboard URL in your browser and navigate to the **Jobs** tab to see job logs in real-time.
 
-<!-- SCREENSHOT: Ray Dashboard - Jobs tab showing the running job with logs
-Alt text: "Ray Dashboard Jobs tab showing the checkpointing job logs" -->
+<!-- SCREENSHOT: Ray Dashboard - Jobs tab showing the running job
+Alt text: "Ray Dashboard Jobs tab showing currently running jobs" -->
+![Alt text: Ray dashboard Jobs tab showing checkpointing run logs.](ray_dashboard.png)
 
 When the job runs for the first time, you'll see output like:
 
@@ -211,22 +212,45 @@ Epoch 1/9: loss=0.0387 [Checkpoint saved to S3]
 
 <!-- SCREENSHOT: Job logs showing "NO CHECKPOINT FOUND - Starting fresh training from epoch 0" and checkpoint saved messages
 Alt text: "Training logs showing fresh start with no checkpoint found and checkpoints being saved to S3" -->
+![Alt text: Training logs showing fresh start with no checkpoint found and checkpoints being saved to S3](ray_dashboard_no_checkpoint.png)
 
 ## Demonstrate checkpoint resume
 
-To verify that checkpointing works, stop the job mid-training using the ODH Dashboard and then resume it. After seeing checkpoints saved in the logs:
+This tutorial uses a **RayJob** without Kueue in the loop, and dashboard **pause / resume** does not reliably stop the Ray driver you see under the Ray dashboard **Jobs** tab—so the demo uses **delete and resubmit** instead: checkpoints already on S3 survive the delete, and the next submission restores from them.
 
-1. Navigate to your RayJob in the ODH Dashboard
-2. Click **Pause** to pause the job
-3. Click **Resume** to resume the job
+After the first submission, wait until logs show at least **one full epoch** (for example `Epoch 0/9`) **and** a checkpoint written to S3—use the Ray dashboard **Jobs** tab or `job.status()` before continuing.
 
-<!-- SCREENSHOT: ODH Dashboard - RayJob detail page showing Stop/Start/Delete buttons
-Alt text: "ODH Dashboard RayJob detail page with Stop, Start, and Delete action buttons" -->
+Delete the RayJob from the OpenShift Data Science UI, or from the notebook:
 
-<!-- SCREENSHOT: ODH Dashboard - RayJob in stopped/paused state
-Alt text: "ODH Dashboard showing a RayJob in stopped state, ready to be resumed" -->
+```python
+job.delete()
+```
 
-When the job restarts, the logs will show that training resumes from the last checkpoint:
+Then submit again using the **same** `RayJob` parameters as before (`job_name`, `cluster_name`, `namespace`, `entrypoint`, and `runtime_env`—and the same S3-backed `storage_path` / run name inside your training script so Ray Train finds prior checkpoints):
+
+```python
+job = RayJob(
+    job_name="checkpointing-job",
+    cluster_name=CLUSTER_NAME,
+    namespace=NAMESPACE,
+    entrypoint="python train_with_checkpoints.py",
+    runtime_env={
+        "working_dir": "./",
+        "pip": ["torch", "torchvision", "s3fs", "pyarrow"],
+        "env_vars": {
+            **AWS_CREDENTIALS,
+            "RAY_TRAIN_WORKER_GROUP_START_TIMEOUT_S": "120",
+        },
+    },
+)
+job.submit()
+```
+
+<!-- SCREENSHOT: ODH Dashboard - RayJob delete or detail actions (optional)
+Alt text: "OpenShift Data Science RayJob detail page with delete or similar actions" -->
+![Alt text: OpenShift Data Science RayJob detail page with delete or similar actions](odh-dashboard-with-running-job.png)
+
+When the second run starts, the logs will show that training resumes from the last checkpoint:
 
 ```
 RESUMING FROM CHECKPOINT - Starting at epoch 2
@@ -236,15 +260,17 @@ Epoch 2/9: loss=0.0214 [Checkpoint saved to S3]
 
 <!-- SCREENSHOT: Job logs showing "RESUMING FROM CHECKPOINT - Starting at epoch 2" message
 Alt text: "Training logs showing successful resume from S3 checkpoint at epoch 2" -->
+![Alt text: Training logs showing successful resume from S3 checkpoint at epoch 2](ray_dashboard-resuming_from_checkpoint.png)
 
 This confirms that the model state, optimizer state, and training progress were all preserved across the job restart.
 
 <!-- SUGGESTION: Add a diagram here showing the checkpoint flow:
 1. Job starts → checks S3 → no checkpoint → starts at epoch 0
 2. Training runs → saves checkpoint after each epoch
-3. Job stopped via Dashboard
-4. Job resumed via Dashboard → checks S3 → finds checkpoint → resumes at epoch N
+3. RayJob deleted (UI or job.delete())
+4. RayJob resubmitted → checks S3 → finds checkpoint → resumes at epoch N
 -->
+![Alt text: Checkpointing flow with S3](flow.png)
 
 ## Clean up resources
 
@@ -256,7 +282,8 @@ cluster.down()
 ```
 
 <!-- SCREENSHOT: ODH Dashboard - Delete confirmation dialog for RayJob
-Alt text: "ODH Dashboard showing the delete confirmation dialog for a RayJob" -->
+Alt text: "RHOAI Dashboard showing the delete confirmation dialog for a RayJob" -->
+![Alt text: RHOAI Dashboard showing the delete confirmation dialog for a RayJob](dashboard_delete.png)
 
 If you no longer need to submit RayJobs from this workbench, you can also remove the admin permission granted earlier:
 
@@ -283,9 +310,9 @@ You've learned how to implement fault-tolerant Ray training on Red Hat OpenShift
 - Configuring S3 storage for model checkpoints
 - Writing training code that automatically saves and restores checkpoints
 - Submitting Ray jobs from notebooks using the CodeFlare SDK
-- Verifying checkpoint resume after job interruption
+- Verifying checkpoint resume after delete and resubmit
 
-This pattern is essential for production ML workloads where training jobs may run for hours or days and need to survive interruptions gracefully.
+This pattern is essential for production ML workloads where training jobs may run for hours or days and need to survive interruptions gracefully—including preemption when those jobs are admitted and managed by Kueue or similar schedulers.
 
 For more examples of Ray on RHOAI, explore the [CodeFlare SDK demo notebooks](https://github.com/project-codeflare/codeflare-sdk/tree/main/demo-notebooks). To learn more about Ray Train's checkpointing capabilities, see the [Ray documentation](https://docs.ray.io/en/latest/train/user-guides/persistent-storage.html).
 
